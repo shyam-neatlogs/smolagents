@@ -154,6 +154,16 @@ model = LlamaCppModel(model_id="ggml-org/gpt-oss-20b-GGUF:MXFP4")
 ```
 </details>
 <details>
+<summary> <b>NVIDIA NIM models</b></summary>
+
+```py
+from smolagents import NvidiaModel
+
+# Reads the API key from the NVIDIA_API_KEY environment variable
+model = NvidiaModel(model_id="nvidia/nemotron-3.5-super-vl-120b-a12b")
+```
+</details>
+<details>
 <summary> <b>Azure models</b></summary>
 
 ```py
@@ -201,6 +211,12 @@ Interactive mode guides you through:
 - Model configuration (type, ID, API settings)
 - Advanced options like additional imports
 - Task prompt input
+
+To see the `smolagent` CLI options with Docker, run the image from the [Hugging Face container repo](https://huggingface.co/containers/smolagents/smolagents).
+
+```bash
+docker run --rm cr.hf.co/smolagents/smolagents:latest --help
+```
 
 Meanwhile `webagent` is a specific web-browsing agent using [helium](https://github.com/mherrmann/helium) (read more [here](https://github.com/huggingface/smolagents/blob/main/src/smolagents/vision_web_browser.py)).
 

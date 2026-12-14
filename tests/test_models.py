@@ -15,11 +15,13 @@
 import json
 import sys
 from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from huggingface_hub import ChatCompletionOutputMessage
 
+from smolagents.agents import CodeAgent
 from smolagents.default_tools import FinalAnswerTool
 from smolagents.models import (
     AmazonBedrockModel,
@@ -33,8 +35,10 @@ from smolagents.models import (
     MessageRole,
     MLXModel,
     Model,
+    NvidiaModel,
     OpenAIModel,
     TransformersModel,
+    agglomerate_stream_deltas,
     get_clean_message_list,
     get_tool_call_from_text,
     get_tool_json_schema,
@@ -42,6 +46,7 @@ from smolagents.models import (
     remove_content_after_stop_sequences,
     supports_stop_parameter,
 )
+from smolagents.monitoring import TokenUsage
 from smolagents.tools import tool
 
 from .utils.markers import require_run_all
@@ -77,6 +82,34 @@ class TestModel:
         assert "max_tokens" not in completion_kwargs
         assert completion_kwargs["temperature"] == 0.7
         assert completion_kwargs["top_p"] == 0.8
+
+    def test_openai_flatten_messages_as_text_survives_serialization_round_trip(self):
+        with patch.object(OpenAIModel, "create_client"):
+            model = OpenAIModel(model_id="local-model", flatten_messages_as_text=True)
+            restored = OpenAIModel.from_dict(json.loads(json.dumps(model.to_dict())))
+
+        messages = [ChatMessage(role=MessageRole.USER, content=[{"type": "text", "text": "Hello"}])]
+        for candidate in (model, restored):
+            response = MagicMock()
+            response.choices[0].message.role = "assistant"
+            response.choices[0].message.content = "OK"
+            response.choices[0].message.tool_calls = None
+            response.usage = None
+            candidate.client.chat.completions.create.return_value = response
+
+            candidate.generate(messages)
+
+            assert candidate.client.chat.completions.create.call_args.kwargs["messages"][0]["content"] == "Hello"
+
+    def test_hard_coded_flattening_is_not_passed_twice_from_dict(self):
+        class HardCodedFlattenModel(Model):
+            def __init__(self, model_id, **kwargs):
+                super().__init__(model_id=model_id, flatten_messages_as_text=True, **kwargs)
+
+        model = HardCodedFlattenModel(model_id="test-model")
+        assert model.to_dict()["flatten_messages_as_text"] is True
+        restored = HardCodedFlattenModel.from_dict(model.to_dict())
+        assert restored.flatten_messages_as_text is True
 
     def test_agglomerate_stream_deltas(self):
         from smolagents.models import (
@@ -792,6 +825,122 @@ class TestOpenAIModel:
             assert result.token_usage is None
 
 
+def make_stream_chunk(content=None, finish_reason=None, usage=None, with_choice=True):
+    """Build an OpenAI-style chat completion chunk."""
+    usage = SimpleNamespace(prompt_tokens=usage[0], completion_tokens=usage[1]) if usage else None
+    choices = []
+    if with_choice:
+        delta = SimpleNamespace(content=content, tool_calls=None)
+        choices = [SimpleNamespace(delta=delta, finish_reason=finish_reason)]
+    return SimpleNamespace(choices=choices, usage=usage)
+
+
+class TestApiModelStreamTokenUsage:
+    """Streamed usage is a total for the whole request, however many chunks carry it."""
+
+    @staticmethod
+    def make_model(model_class, chunks):
+        model = model_class(model_id="test-model", api_key="test-key")
+        model.client = MagicMock()
+        if model_class is LiteLLMModel:
+            model.client.completion.return_value = iter(chunks)
+        else:
+            model.client.chat.completions.create.return_value = iter(chunks)
+        return model
+
+    @pytest.mark.parametrize("model_class", [OpenAIModel, LiteLLMModel, InferenceClientModel])
+    @pytest.mark.parametrize(
+        "chunks",
+        [
+            pytest.param(
+                [
+                    make_stream_chunk("Hello", usage=(100, 1)),
+                    make_stream_chunk(" there", usage=(100, 2)),
+                    make_stream_chunk("!", usage=(100, 3)),
+                    make_stream_chunk(finish_reason="stop", usage=(100, 3)),
+                ],
+                id="usage_on_every_chunk",
+            ),
+            pytest.param(
+                [
+                    make_stream_chunk("Hello"),
+                    make_stream_chunk(" there"),
+                    make_stream_chunk("!", finish_reason="stop"),
+                    make_stream_chunk(usage=(100, 3), with_choice=False),
+                ],
+                id="usage_on_final_chunk_only",
+            ),
+        ],
+    )
+    def test_generate_stream_reports_request_usage_once(self, model_class, chunks):
+        model = self.make_model(model_class, chunks)
+        messages = [ChatMessage(role=MessageRole.USER, content=[{"type": "text", "text": "Hi"}])]
+
+        deltas = list(model.generate_stream(messages))
+
+        assert [delta.token_usage for delta in deltas if delta.token_usage] == [
+            TokenUsage(input_tokens=100, output_tokens=3)
+        ]
+        message = agglomerate_stream_deltas(deltas)
+        assert message.content == "Hello there!"
+        assert message.token_usage == TokenUsage(input_tokens=100, output_tokens=3)
+
+    @pytest.mark.parametrize("model_class", [OpenAIModel, LiteLLMModel, InferenceClientModel])
+    def test_generate_stream_without_usage(self, model_class):
+        model = self.make_model(model_class, [make_stream_chunk("Hello", finish_reason="stop")])
+        messages = [ChatMessage(role=MessageRole.USER, content=[{"type": "text", "text": "Hi"}])]
+
+        deltas = list(model.generate_stream(messages))
+
+        assert all(delta.token_usage is None for delta in deltas)
+
+    @pytest.mark.parametrize("model_class", [OpenAIModel, LiteLLMModel, InferenceClientModel])
+    def test_streamed_planning_step_records_request_usage(self, model_class):
+        chunks = [
+            make_stream_chunk("Plan", usage=(100, 1)),
+            make_stream_chunk(": step 1", usage=(100, 3)),
+            make_stream_chunk(finish_reason="stop", usage=(100, 3)),
+        ]
+        agent = CodeAgent(
+            tools=[], model=self.make_model(model_class, chunks), stream_outputs=True, planning_interval=1
+        )
+
+        planning_step = list(agent._generate_planning_step("Do it", is_first_step=True, step=1))[-1]
+
+        assert planning_step.token_usage == TokenUsage(input_tokens=100, output_tokens=3)
+
+
+class TestProviderResponseErrors:
+    @pytest.mark.parametrize("model_class", [OpenAIModel, InferenceClientModel])
+    def test_error_payload_includes_provider_message(self, model_class):
+        model = model_class(model_id="test-model", api_key="test-key")
+        model.client = MagicMock()
+        response = SimpleNamespace(
+            error={"message": "Provider returned error: upstream overloaded", "code": 502}, choices=None
+        )
+        if model_class is InferenceClientModel:
+            model.client.chat_completion.return_value = response
+        else:
+            model.client.chat.completions.create.return_value = response
+
+        with pytest.raises(RuntimeError, match=r"Provider returned error: upstream overloaded \(code 502\)"):
+            model.generate([ChatMessage(role=MessageRole.USER, content="Hi")])
+
+    @pytest.mark.parametrize("model_class", [OpenAIModel, InferenceClientModel])
+    @pytest.mark.parametrize("choices", [None, []])
+    def test_empty_choices_raise_clear_error(self, model_class, choices):
+        model = model_class(model_id="test-model", api_key="test-key")
+        model.client = MagicMock()
+        response = SimpleNamespace(choices=choices)
+        if model_class is InferenceClientModel:
+            model.client.chat_completion.return_value = response
+        else:
+            model.client.chat.completions.create.return_value = response
+
+        with pytest.raises(RuntimeError, match="response contained no choices"):
+            model.generate([ChatMessage(role=MessageRole.USER, content="Hi")])
+
+
 class TestLlamaCppModel:
     @pytest.mark.parametrize("openai_api_key", [None, "personal-openai-key"])
     def test_default_client_does_not_use_openai_environment_credentials(self, monkeypatch, openai_api_key):
@@ -892,6 +1041,122 @@ class TestLlamaCppModel:
         assert restored.api_base == model.api_base
         assert restored.kwargs == model.kwargs
         assert restored.client_kwargs["api_key"] == "no-key-required"
+
+
+class TestNvidiaModel:
+    @pytest.mark.parametrize("openai_api_key", [None, "personal-openai-key"])
+    def test_default_client_uses_nvidia_endpoint_and_environment_key(self, monkeypatch, openai_api_key):
+        if openai_api_key is None:
+            monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+        else:
+            monkeypatch.setenv("OPENAI_API_KEY", openai_api_key)
+        monkeypatch.setenv("NVIDIA_API_KEY", "nvidia-test-key")
+
+        with patch("openai.OpenAI") as MockOpenAI:
+            model = NvidiaModel(model_id="nvidia/nemotron-3.5-super-vl-120b-a12b")
+
+        MockOpenAI.assert_called_once_with(
+            base_url="https://integrate.api.nvidia.com/v1",
+            api_key="nvidia-test-key",
+            organization=None,
+            project=None,
+        )
+        assert model.client == MockOpenAI.return_value
+
+    def test_missing_nvidia_key_does_not_fall_back_to_openai_key(self, monkeypatch):
+        monkeypatch.delenv("NVIDIA_API_KEY", raising=False)
+        monkeypatch.setenv("OPENAI_API_KEY", "personal-openai-key")
+
+        with patch("openai.OpenAI") as MockOpenAI:
+            NvidiaModel(model_id="nvidia/nemotron-3.5-super-vl-120b-a12b")
+
+        assert MockOpenAI.call_args.kwargs["api_key"] == "no-key-required"
+
+    def test_explicit_endpoint_and_key_overrides(self, monkeypatch):
+        monkeypatch.setenv("NVIDIA_API_KEY", "nvidia-env-key")
+
+        with patch("openai.OpenAI") as MockOpenAI:
+            NvidiaModel(
+                model_id="nvidia/nemotron-3.5-super-vl-120b-a12b",
+                api_base="http://127.0.0.1:8000/v1",
+                api_key="nvidia-explicit-key",
+                client_kwargs={"max_retries": 5},
+            )
+
+        MockOpenAI.assert_called_once_with(
+            base_url="http://127.0.0.1:8000/v1",
+            api_key="nvidia-explicit-key",
+            organization=None,
+            project=None,
+            max_retries=5,
+        )
+
+    def test_generate_forwards_exact_model_id_tools_and_options(self):
+        model_id = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+
+        @tool
+        def lookup_order(order_id: str) -> str:
+            """Look up an order.
+
+            Args:
+                order_id: The order identifier to look up.
+            """
+            return f"Order {order_id} is ready."
+
+        mock_response = MagicMock()
+        mock_response.choices[0].message.role = "assistant"
+        mock_response.choices[0].message.content = "Order A-10042 is ready."
+        mock_response.choices[0].message.tool_calls = None
+        mock_response.usage.prompt_tokens = 10
+        mock_response.usage.completion_tokens = 5
+
+        with patch("openai.OpenAI"):
+            model = NvidiaModel(model_id=model_id, api_key="nvidia-test-key", temperature=0.2, max_tokens=128)
+            model.client.chat.completions.create.return_value = mock_response
+            result = model.generate(
+                [ChatMessage(role=MessageRole.USER, content="Look up order A-10042")],
+                tools_to_call_from=[lookup_order],
+                top_p=0.9,
+            )
+
+        completion_kwargs = model.client.chat.completions.create.call_args.kwargs
+        assert completion_kwargs["model"] == model_id
+        assert completion_kwargs["tools"] == [get_tool_json_schema(lookup_order)]
+        assert completion_kwargs["tool_choice"] == "required"
+        assert completion_kwargs["temperature"] == 0.2
+        assert completion_kwargs["max_tokens"] == 128
+        assert completion_kwargs["top_p"] == 0.9
+        assert result.content == "Order A-10042 is ready."
+
+    def test_public_import_and_serialization_round_trip(self, monkeypatch):
+        from smolagents import NvidiaModel as PublicNvidiaModel
+        from smolagents.models import MODEL_REGISTRY
+
+        assert PublicNvidiaModel is NvidiaModel
+        assert MODEL_REGISTRY["NvidiaModel"] is NvidiaModel
+
+        monkeypatch.setenv("NVIDIA_API_KEY", "nvidia-env-key")
+        with patch("openai.OpenAI"):
+            model = NvidiaModel(
+                model_id="nvidia/nemotron-3.5-super-vl-120b-a12b",
+                api_base="http://127.0.0.1:8000/v1",
+                api_key="nvidia-explicit-key",
+                temperature=0.3,
+            )
+            serialized = model.to_dict()
+            restored = MODEL_REGISTRY["NvidiaModel"].from_dict(serialized)
+
+        assert serialized == {
+            "model_id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "api_base": "http://127.0.0.1:8000/v1",
+            "temperature": 0.3,
+        }
+        assert "api_key" not in serialized
+        assert "nvidia-explicit-key" not in json.dumps(serialized)
+        assert restored.model_id == model.model_id
+        assert restored.api_base == model.api_base
+        assert restored.kwargs == model.kwargs
+        assert restored.client_kwargs["api_key"] == "nvidia-env-key"
 
 
 class TestAmazonBedrockModel:
@@ -1079,6 +1344,106 @@ class TestTransformersModel:
             assert model.processor == mocks["transformers.AutoProcessor.from_pretrained"].return_value
             assert mocks["transformers.AutoProcessor.from_pretrained"].call_args.args == ("test-model",)
             assert mocks["transformers.AutoProcessor.from_pretrained"].call_args.kwargs == {"trust_remote_code": True}
+
+    @staticmethod
+    def _make_mock_transformers_model(generate_fn):
+        from types import SimpleNamespace
+
+        from transformers import TextIteratorStreamer
+
+        prompt_tensor = SimpleNamespace(shape=(1, 4))
+        prompt_tensor.to = lambda device: prompt_tensor
+        tokenizer = SimpleNamespace(
+            apply_chat_template=lambda *args, **kwargs: prompt_tensor,
+            decode=lambda *args, **kwargs: "",
+        )
+        model = TransformersModel.__new__(TransformersModel)
+        model.flatten_messages_as_text = True
+        model.tool_name_key = "name"
+        model.tool_arguments_key = "arguments"
+        model.kwargs = {}
+        model.model_id = "test-model"
+        model._is_vlm = False
+        model.apply_chat_template_kwargs = {}
+        model.tokenizer = tokenizer
+        model.model = SimpleNamespace(device="cpu", generate=generate_fn)
+        model.streamer = TextIteratorStreamer(tokenizer, skip_prompt=True, skip_special_tokens=True)
+        return model
+
+    def test_generate_stream_propagates_generation_error(self):
+        def failing_generate(**kwargs):
+            raise RuntimeError("CUDA out of memory")
+
+        model = self._make_mock_transformers_model(failing_generate)
+        deltas = []
+        with pytest.raises(RuntimeError, match="CUDA out of memory"):
+            for delta in model.generate_stream([{"role": "user", "content": "hi"}]):
+                deltas.append(delta)
+        assert deltas == []
+
+    def test_generate_stream_propagates_mid_stream_error(self):
+        def failing_mid_stream(streamer, **kwargs):
+            streamer.on_finalized_text("hello", stream_end=False)
+            raise RuntimeError("mid-stream failure")
+
+        model = self._make_mock_transformers_model(failing_mid_stream)
+        deltas = []
+        with pytest.raises(RuntimeError, match="mid-stream failure"):
+            for delta in model.generate_stream([{"role": "user", "content": "hi"}]):
+                deltas.append(delta.content)
+        assert deltas == ["hello"]
+
+    def test_generate_stream_early_close_does_not_leak_to_next_call(self):
+        import threading
+
+        call_count = {"n": 0}
+        closed_event = threading.Event()
+        first_finished = threading.Event()
+
+        def two_call_generate(streamer, **kwargs):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                streamer.on_finalized_text("old-1", stream_end=False)
+                closed_event.wait(timeout=2.0)
+                streamer.on_finalized_text("old-2", stream_end=False)
+                streamer.on_finalized_text("old-3", stream_end=True)
+                first_finished.set()
+            else:
+                streamer.on_finalized_text("new-1", stream_end=False)
+                streamer.on_finalized_text("new-2", stream_end=True)
+
+        model = self._make_mock_transformers_model(two_call_generate)
+        gen1 = model.generate_stream([{"role": "user", "content": "first"}])
+        assert next(gen1).content == "old-1"
+        closed_event.set()
+        gen1.close()
+        assert first_finished.wait(timeout=2.0)
+
+        deltas2 = [delta.content for delta in model.generate_stream([{"role": "user", "content": "second"}])]
+        assert deltas2 == ["new-1", "new-2"]
+
+    def test_generate_stream_early_close_triggers_stopping_criteria(self):
+        import time
+
+        observed = {"criteria_len": 0, "cancelled": False}
+
+        def cancellable_generate(streamer, stopping_criteria, **kwargs):
+            observed["criteria_len"] = len(stopping_criteria)
+            streamer.on_finalized_text("tok-1", stream_end=False)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if stopping_criteria[-1](None, None):
+                    observed["cancelled"] = True
+                    return
+                time.sleep(0.01)
+
+        model = self._make_mock_transformers_model(cancellable_generate)
+        gen = model.generate_stream([{"role": "user", "content": "hi"}], stop_sequences=["END"])
+        assert next(gen).content == "tok-1"
+        gen.close()
+
+        assert observed["criteria_len"] == 2
+        assert observed["cancelled"] is True
 
 
 def test_get_clean_message_list_basic():
