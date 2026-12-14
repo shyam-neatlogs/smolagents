@@ -1282,6 +1282,8 @@ class ApiModel(Model):
 def is_rate_limit_error(exception: BaseException) -> bool:
     """Check if the exception is a rate limit error."""
     error_str = str(exception).lower()
+    if "quota" in error_str:
+        return False
     return (
         "429" in error_str
         or "rate limit" in error_str
